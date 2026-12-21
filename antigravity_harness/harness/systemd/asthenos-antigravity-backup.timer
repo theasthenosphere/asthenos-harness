@@ -1,0 +1,10 @@
+[Unit]
+Description=Daily Asthenosphere Antigravity state backup timer
+
+[Timer]
+OnCalendar=*-*-* 04:30:00
+Persistent=true
+RandomizedDelaySec=120
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,9 @@
+[Unit]
+Description=Daily opencode state backup (04:20 local)
+
+[Timer]
+OnCalendar=*-*-* 04:20
+Persistent=true
+
+[Install]
+WantedBy=timers.target

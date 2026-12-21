@@ -1,0 +1,604 @@
+#!/usr/bin/env python3
+"""ap — Asthenosphere autopilot control CLI (zero-token, no AI round-trip).
+
+Every action here mutates the same files the plugin core reads, so nothing
+goes through the model. Mirrors the core's DEFAULTS/PROFILES so `ap status`
+reports the same effective knobs the loop actually uses.
+
+The core caches loop state in memory at module load and rewrites the WHOLE
+loop_state.json on any saveLoop, so an external edit gets clobbered by the
+next save from a live session. `--live-safe` therefore refuses to touch
+loop_state and tells you to use the in-session `resume` word instead.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+DIR = Path(os.environ.get("HOME", "~")).expanduser() / ".local/share/asthenos/autopilot"
+ENABLED = DIR / "enabled"
+PAUSED = DIR / "paused"
+LOOP_STATE = DIR / "loop_state.json"
+ROUTING = DIR / "routing_state.json"
+AUTOPILOT_LOG = DIR / "autopilot.jsonl"
+ROUNDS_LOG = DIR / "rounds.jsonl"
+DONE_LOG = DIR / "completed.jsonl"
+QUEUE = DIR / "queue.md"
+ASSIGNMENT = DIR / "assignment.md"
+BRIEFING = DIR / "return_briefing.md"
+
+# Keep in sync with cores/asthenos-autopilot.core.js DEFAULTS.
+DEFAULTS = {
+    "delay_s": 45, "max_continues": 25, "no_progress_repeat": 3, "max_hours": 4,
+    "tick_s": 15, "model_routing": True, "task_class": "coding",
+    "swarm_routing": False, "force_model": "", "session": "",
+    "max_context_tokens": 0, "max_push_failures": 3, "no_toolcall_repeat": 2,
+    "hold_agents": ["plan"], "done_mode": "rotate", "max_items": 10,
+    "audit_every": 5, "supervision": "supervised",
+}
+PROFILES = {
+    "supervised": {"max_continues": 0, "max_items": 0, "max_hours": 24,
+                   "no_progress_repeat": 4, "no_toolcall_repeat": 3,
+                   "max_push_failures": 5, "audit_every": 5, "pace_primary_rpm": 30},
+    "unattended": {"max_continues": 25, "max_items": 10, "max_hours": 4,
+                   "no_progress_repeat": 3, "no_toolcall_repeat": 2,
+                   "max_push_failures": 3, "audit_every": 3, "pace_primary_rpm": 24},
+}
+# Knobs an operator may set. Anything else is refused rather than silently stored.
+SETTABLE = set(DEFAULTS) | {"pace_primary_rpm", "sessions"}
+
+
+def _read_json(path: Path, fallback):
+    try:
+        return json.loads(path.read_text())
+    except Exception:
+        return fallback
+
+
+def read_cfg() -> dict:
+    """Raw knobs as stored in `enabled` (empty dict when the file is a bare flag)."""
+    if not ENABLED.exists():
+        return {}
+    try:
+        raw = ENABLED.read_text().strip()
+        return json.loads(raw) if raw.startswith("{") else {}
+    except Exception:
+        return {}
+
+
+def effective(cfg: dict) -> dict:
+    """Apply profile then stored keys — same order as the core's readConfig."""
+    profile = PROFILES.get(cfg.get("supervision", "supervised"), PROFILES["supervised"])
+    eff = {**DEFAULTS, **profile, **cfg}
+    eff.pop("armedAt", None)
+    return eff
+
+
+def armed_at() -> float | None:
+    try:
+        return ENABLED.stat().st_mtime
+    except Exception:
+        return None
+
+
+def is_armed() -> bool:
+    return ENABLED.exists() and not PAUSED.exists()
+
+
+def target_sessions(cfg: dict, loop: dict) -> list[str]:
+    """Resolve the session targeting field to concrete ids from loop_state."""
+    raw = cfg.get("session", "")
+    if isinstance(raw, str) and raw.strip():
+        raw = [s.strip() for s in raw.split(",") if s.strip()]
+    if not raw:
+        return sorted(loop)
+    out = []
+    for pat in raw:
+        hits = [s for s in loop if s.startswith(pat)]
+        out.extend(hits or ([pat] if pat in loop else []))
+    seen, uniq = set(), []
+    for s in out:
+        if s not in seen:
+            seen.add(s)
+            uniq.append(s)
+    return uniq
+
+
+def atomic_write(path: Path, text: str) -> None:
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(text)
+    os.replace(tmp, path)
+
+
+def write_cfg(cfg: dict) -> None:
+    DIR.mkdir(parents=True, exist_ok=True)
+    atomic_write(ENABLED, json.dumps(cfg, indent=2) + "\n")
+
+
+def opencode_live() -> bool:
+    try:
+        r = subprocess.run(["pgrep", "-f", "ai.opencode.desktop"],
+                           capture_output=True, text=True, timeout=5)
+        return r.returncode == 0
+    except Exception:
+        return False
+
+
+def tail_jsonl(path: Path, n: int) -> list[dict]:
+    if not path.exists():
+        return []
+    rows = []
+    for line in path.read_text(errors="replace").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            rows.append(json.loads(line))
+        except Exception:
+            continue
+    return rows[-n:]
+
+
+# ── actions ────────────────────────────────────────────────────────────────
+
+def cmd_status(args) -> int:
+    cfg = read_cfg()
+    eff = effective(cfg)
+    loop = _read_json(LOOP_STATE, {})
+    routing = _read_json(ROUTING, {})
+
+    armed = ENABLED.exists()
+    paused = PAUSED.exists()
+    at = armed_at()
+    age_h = (time.time() - at) / 3600 if at else None
+
+    print("== AUTOPILOT ==")
+    if not armed:
+        print("  disarmed       (no `enabled` flag)")
+    elif paused:
+        print(f"  PAUSED         (paused flag present; window frozen since mtime)")
+    else:
+        print("  armed          (flag present, not paused)")
+    if age_h is not None:
+        window = eff.get("max_hours", 0)
+        left = window - age_h
+        state = "EXPIRED" if window and left <= 0 else "in-window"
+        extra = f", {left:.1f}h left" if window else ""
+        print(f"  window         {age_h:.2f}h elapsed of {window}h [{state}{extra}]")
+
+    print(f"  supervision    {eff['supervision']}  done_mode={eff['done_mode']}")
+    print(f"  model          {eff.get('force_model') or '(routing)'}  routing={eff['model_routing']}")
+    print(f"  delay_s        {eff['delay_s']}   task_class={eff['task_class']}")
+    print(f"  caps           max_continues={eff['max_continues']} max_items={eff['max_items']} "
+          f"audit_every={eff['audit_every']} rpm={eff.get('pace_primary_rpm', '-')}")
+    if cfg.get("sessions"):
+        print(f"  per-session    {json.dumps(cfg['sessions'])}")
+
+    targets = target_sessions(cfg, loop)
+    print(f"\n== SESSIONS ({len(targets)}) ==")
+    any_down = False
+    for sid in targets:
+        st = loop.get(sid, {})
+        if not st:
+            print(f"  {sid}  (no loop state)")
+            continue
+        down = bool(st.get("stoodDown"))
+        any_down = any_down or down
+        bits = [f"consec={st.get('consecutive', 0)}", f"done={st.get('itemsDone', 0)}",
+                f"pushFails={st.get('pushFails', 0)}", f"noTools={st.get('noTools', 0)}",
+                f"ctx={st.get('tokensCtx', 0)}"]
+        if st.get("modelOverride"):
+            bits.append(f"model={st['modelOverride']}")
+        if down:
+            bits.append(f"STOOD DOWN: {st.get('standDownReason', '?')}")
+        print(f"  {sid}\n    " + "  ".join(bits))
+
+    if routing.get("cooldownProviders"):
+        print(f"\n== COOLDOWNS ==\n  {json.dumps(routing['cooldownProviders'])}")
+    if routing.get("excludeModels"):
+        print(f"\n== EXCLUDED ==\n  {json.dumps(routing['excludeModels'])}")
+
+    if any_down:
+        print("\n  NOTE: stoodDown is latched IN MEMORY in the running plugin.")
+        print("        `ap reset --force` writes the file but a live core will")
+        print("        overwrite it; use the in-session word `resume` instead.")
+    return 0
+
+
+def cmd_arm(args) -> int:
+    cfg = read_cfg()
+    write_cfg(cfg)
+    if PAUSED.exists():
+        PAUSED.unlink()
+        print("armed (and cleared pause flag)")
+    else:
+        print("armed")
+    print("undo: ap off")
+    return 0
+
+
+def cmd_off(args) -> int:
+    if ENABLED.exists():
+        ENABLED.unlink()
+    if PAUSED.exists():
+        PAUSED.unlink()
+    print("disarmed — enabled flag removed")
+    print("undo: ap on")
+    return 0
+
+
+def cmd_pause(args) -> int:
+    if not ENABLED.exists():
+        print("not armed; nothing to pause", file=sys.stderr)
+        return 1
+    if not PAUSED.exists():
+        PAUSED.write_text(time.strftime("%Y-%m-%dT%H:%M:%S%z") + "\n")
+    print("paused — config and window preserved; loop skips this session")
+    print("undo: ap resume")
+    return 0
+
+
+def cmd_resume(args) -> int:
+    did = []
+    if PAUSED.exists():
+        PAUSED.unlink()
+        did.append("pause flag removed")
+    else:
+        did.append("was not paused")
+    did += _clear_latch()
+    did += _hot_reload_core()
+    print("resume: " + "; ".join(did))
+    return 0
+
+
+CORE_JS = Path.home() / "Asthenosphere/opencode_harness/harness/cores/asthenos-autopilot.core.js"
+
+
+def _hot_reload_core() -> list[str]:
+    """Bump the core file's mtime so the live dispatcher hot-reloads and
+    re-reads loop_state.json from disk (re-instantiating with the cleared
+    latch). This replaces the old 'type resume in-session' path, which depended
+    on the chat.message hook — silently dead in the desktop since the Sep 27
+    bundle update."""
+    try:
+        os.utime(CORE_JS, None)
+        return ["core hot-reload triggered (mtime bump)"]
+    except Exception as e:  # noqa: BLE001
+        return [f"hot-reload touch FAILED: {e} — restart opencode instead"]
+
+
+def _clear_latch() -> list[str]:
+    """Clear stoodDown / standDownReason in loop_state.json on disk. The plugin
+    holds the latch in memory, so this only takes effect once the delegate is
+    re-instantiated — see _hot_reload_core (mtime bump forces that)."""
+    did = []
+    loop = _read_json(LOOP_STATE, None)
+    if not isinstance(loop, dict):
+        if LOOP_STATE.exists():
+            return ["loop_state unreadable — NOT touched"]
+        return did
+    changed = False
+    for sid, st in loop.items():
+        if isinstance(st, dict) and st.get("stoodDown"):
+            st["stoodDown"] = False
+            st["standDownReason"] = ""
+            changed = True
+    if not changed:
+        return did
+    atomic_write(LOOP_STATE, json.dumps(loop, indent=1) + "\n")
+    did.append("stoodDown latch cleared on disk")
+    return did
+
+
+def cmd_reset_timer(args) -> int:
+    if not ENABLED.exists():
+        print("not armed; nothing to reset", file=sys.stderr)
+        return 1
+    now = time.time()
+    os.utime(ENABLED, (now, now))
+    cfg = read_cfg()
+    window = effective(cfg).get("max_hours", 0)
+    print(f"timer reset — armedAt = now; full {window}h window available")
+    return 0
+
+
+def cmd_reset(args) -> int:
+    """The one-shot unblock: clear pause, restart window, clear stoodDown.
+
+    The in-memory latch is cleared by triggering the dispatcher's hot-reload
+    (mtime bump → delegate re-instantiates → loop_state.json re-read from
+    disk), so `--force` is no longer needed. Only targeted sessions are
+    unlatched, and cfg is honored even when armed state is the same file."""
+    did = []
+    if PAUSED.exists():
+        PAUSED.unlink()
+        did.append("pause flag cleared")
+    if not ENABLED.exists():
+        print("not armed — nothing to reset", file=sys.stderr)
+        return 1
+    now = time.time()
+    os.utime(ENABLED, (now, now))
+    did.append("24h window restarted")
+
+    loop = _read_json(LOOP_STATE, {})
+    cfg = read_cfg()
+    targets = target_sessions(cfg, loop)
+    cleared = []
+    for sid in targets:
+        st = loop.get(sid)
+        if st and st.get("stoodDown"):
+            st["stoodDown"] = False
+            st["standDownReason"] = ""
+            st["consecutive"] = 0
+            st["pushFails"] = 0
+            st["noTools"] = 0
+            cleared.append(sid)
+    if cleared:
+        atomic_write(LOOP_STATE, json.dumps(loop, indent=1) + "\n")
+        did.append(f"stoodDown cleared: {', '.join(s[:18] for s in cleared)}")
+    did += _hot_reload_core()
+
+    print("reset: " + "; ".join(did))
+    return 0
+
+
+def _coerce(v: str):
+    low = v.lower()
+    if low in ("true", "yes", "on"):
+        return True
+    if low in ("false", "no", "off"):
+        return False
+    try:
+        return int(v)
+    except ValueError:
+        pass
+    if "," in v:
+        return [p.strip() for p in v.split(",") if p.strip()]
+    return v
+
+
+def cmd_set(args) -> int:
+    cfg = read_cfg()
+    changed = []
+    for pair in args.pairs:
+        if "=" not in pair:
+            print(f"bad knob (need key=value): {pair}", file=sys.stderr)
+            return 1
+        k, v = pair.split("=", 1)
+        k = k.strip()
+        if k not in SETTABLE:
+            print(f"unknown knob: {k}\nvalid: {' '.join(sorted(SETTABLE))}", file=sys.stderr)
+            return 1
+        cfg[k] = _coerce(v)
+        changed.append(f"{k}={v}")
+    write_cfg(cfg)
+    eff = effective(cfg)
+    print("set: " + ", ".join(changed))
+    print(f"  effective now: delay_s={eff['delay_s']} max_continues={eff['max_continues']} "
+          f"max_hours={eff['max_hours']} supervision={eff['supervision']}")
+    print("undo: ap set key=<old value>   (live within ~2s, no restart)")
+    return 0
+
+
+def cmd_log(args) -> int:
+    rows = tail_jsonl(AUTOPILOT_LOG, args.n)
+    for r in rows:
+        keep = {k: v for k, v in r.items() if k in
+                ("ts", "action", "session", "reason", "model", "provider", "rounds", "items")}
+        print(json.dumps(keep))
+    if not rows:
+        print("(no decisions logged)")
+    return 0
+
+
+def cmd_rounds(args) -> int:
+    rows = tail_jsonl(ROUNDS_LOG, args.n)
+    for r in rows:
+        print(json.dumps({k: v for k, v in r.items()
+                          if k in ("ts", "session", "item", "model", "bytes", "summary", "done")}))
+    if not rows:
+        print("(no rounds logged)")
+    return 0
+
+
+def cmd_done(args) -> int:
+    rows = tail_jsonl(DONE_LOG, args.n)
+    for r in rows:
+        print(json.dumps({k: v for k, v in r.items() if k in ("ts", "session", "item", "evidence")}))
+    if not rows:
+        print("(nothing completed)")
+    return 0
+
+
+def cmd_queue(args) -> int:
+    if QUEUE.exists():
+        sys.stdout.write(QUEUE.read_text())
+    else:
+        print("(no queue.md)")
+    return 0
+
+
+def cmd_briefing(args) -> int:
+    if BRIEFING.exists():
+        sys.stdout.write(BRIEFING.read_text())
+    else:
+        print("(no briefing yet)")
+    return 0
+
+
+def cmd_assignment(args) -> int:
+    if args.text:
+        ASSIGNMENT.write_text(args.text if args.text.endswith("\n") else args.text + "\n")
+        print(f"assignment updated ({len(args.text)} chars) -> {ASSIGNMENT}")
+    elif ASSIGNMENT.exists():
+        sys.stdout.write(ASSIGNMENT.read_text())
+    else:
+        print("(no assignment.md)")
+    return 0
+
+
+# ── diagnostics (delegates to asthenos_diag; that module is read-only) ─────
+
+def _diag():
+    import importlib
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    return importlib.import_module("asthenos_diag")
+
+
+def cmd_doctor(args) -> int:
+    d = _diag()
+    findings = d.doctor(args.session)
+    color = {"error": "\033[31m", "warn": "\033[33m", "info": "\033[36m", "ok": "\033[32m"}
+    reset = "\033[0m"
+    use_color = sys.stdout.isatty()
+    print("== DOCTOR ==")
+    for f in findings:
+        tag = f["level"].upper()
+        c = color.get(f["level"], "") if use_color else ""
+        r = reset if use_color else ""
+        print(f"{c}[{tag}]{r} {f['code']}")
+        print(f"        {f['what']}")
+        if f["why"]:
+            print(f"        why: {f['why']}")
+        if f["fix"]:
+            print(f"        fix: {f['fix']}")
+        print()
+    counts = {}
+    for f in findings:
+        counts[f["level"]] = counts.get(f["level"], 0) + 1
+    print("  " + "  ".join(f"{k}={v}" for k, v in sorted(counts.items())))
+    return 1 if counts.get("error") else 0
+
+
+def cmd_diag(args) -> int:
+    d = _diag()
+    what = args.what
+    if what == "sessions":
+        for s in d.sessions(args.n):
+            h = d.session_health(s["id"])
+            flags = []
+            if h.get("degenerate"):
+                flags.append("DEGENERATE")
+            if h.get("trailing_empty_assistant"):
+                flags.append(f"empty×{h['trailing_empty_assistant']}")
+            print(f"  {s['id']}  {d.human_age(s['age_s']):>7}  "
+                  f"{(s['title'] or '')[:34]:<34} {s['agent'] or '-':<7} "
+                  f"{(s['model'] or '-')[:24]:<24} {' '.join(flags)}")
+    elif what == "watchdog":
+        w = d.watchdog()
+        print(f"  sessions={w['sessions']} log_age={w['log_age']} "
+              f"down={len(w['any_down'])} open_degen={len(w['degen_open'])} "
+              f"scrubs_recent={w['scrub_count_recent']}")
+        for sid, st in w["state"].items():
+            if st.get("stoodDown") or (st.get("runs") or 0) > 0:
+                print(f"    {sid}  band={st.get('band')} runs={st.get('runs')} "
+                      f"down={st.get('stoodDown')}")
+        for r in w["tail"][-args.n:]:
+            print("    " + json.dumps({k: v for k, v in r.items()
+                                      if k in ("ts", "session", "action", "reason", "count")}))
+    elif what == "session":
+        if not args.session:
+            print("need a session id", file=sys.stderr)
+            return 1
+        print(json.dumps(d.session_health(args.session), indent=1))
+    elif what == "host":
+        print(json.dumps(d.opencode_host(), indent=1))
+    else:
+        print(f"unknown: {what}", file=sys.stderr)
+        return 1
+    return 0
+
+
+def cmd_tail(args) -> int:
+    """Follow a jsonl stream like `tail -f` (Ctrl-C to stop)."""
+    d = _diag()
+    path = {"ap": AP_LOG, "rounds": ROUNDS_LOG, "wd": WD_DIR / "watchdog.jsonl",
+            "done": DONE_LOG}.get(args.stream)
+    if not path or not path.exists():
+        print(f"no such stream: {path}", file=sys.stderr)
+        return 1
+    print(f"# following {path} (ctrl-c to stop)", file=sys.stderr)
+    seen = 0
+    try:
+        while True:
+            rows = d.tail_jsonl(path, args.n)
+            for r in rows[seen:]:
+                print(json.dumps({k: v for k, v in r.items()
+                                  if k in ("ts", "session", "action", "reason", "model",
+                                           "provider", "item", "evidence", "count")}))
+            seen = len(rows)
+            time.sleep(args.interval)
+    except KeyboardInterrupt:
+        return 0
+
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="ap", description="Asthenosphere autopilot control")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    sub.add_parser("status", help="armed? window? per-session state + why").set_defaults(fn=cmd_status)
+    sub.add_parser("on", help="arm (creates `enabled`)").set_defaults(fn=cmd_arm)
+    sub.add_parser("off", help="disarm (removes `enabled`)").set_defaults(fn=cmd_off)
+    sub.add_parser("pause", help="soft-park, keeps config + window").set_defaults(fn=cmd_pause)
+    sub.add_parser("resume", help="clear the pause flag").set_defaults(fn=cmd_resume)
+    sub.add_parser("reset-timer", help="restart the 24h armed window").set_defaults(fn=cmd_reset_timer)
+    r = sub.add_parser("reset", help="clear pause + restart window + clear stoodDown")
+    r.add_argument("--force", action="store_true",
+                   help="write loop_state even while opencode is live (it will be clobbered)")
+    r.set_defaults(fn=cmd_reset)
+
+    s = sub.add_parser("set", help="set knobs, e.g. ap set delay_s=120 supervision=unattended")
+    s.add_argument("pairs", nargs="+")
+    s.set_defaults(fn=cmd_set)
+
+    for name, fn, helptext in (
+        ("log", cmd_log, "tail autopilot.jsonl decisions"),
+        ("rounds", cmd_rounds, "tail per-push round records"),
+        ("done", cmd_done, "tail the completion ledger"),
+        ("queue", cmd_queue, "print queue.md"),
+        ("briefing", cmd_briefing, "print the last return briefing"),
+    ):
+        sp = sub.add_parser(name, help=helptext)
+        sp.add_argument("-n", type=int, default=15)
+        sp.set_defaults(fn=fn)
+
+    a = sub.add_parser("assignment", help="print or replace assignment.md")
+    a.add_argument("text", nargs="?")
+    a.set_defaults(fn=cmd_assignment)
+
+    doc = sub.add_parser("doctor", help="ranked health findings for the whole agent stack")
+    doc.add_argument("--session", help="also check this specific session id")
+    doc.set_defaults(fn=cmd_doctor)
+
+    dg = sub.add_parser("diag", help="read-only introspection")
+    dg.add_argument("what", choices=["sessions", "watchdog", "session", "host"])
+    dg.add_argument("session", nargs="?")
+    dg.add_argument("-n", type=int, default=20)
+    dg.set_defaults(fn=cmd_diag)
+
+    tl = sub.add_parser("tail", help="follow a log stream (ctrl-c to stop)")
+    tl.add_argument("stream", choices=["ap", "rounds", "wd", "done"])
+    tl.add_argument("-n", type=int, default=50, help="window size")
+    tl.add_argument("--interval", type=float, default=1.0)
+    tl.set_defaults(fn=cmd_tail)
+    return p
+
+
+def main(argv=None) -> int:
+    args = build_parser().parse_args(argv)
+    try:
+        return args.fn(args)
+    except BrokenPipeError:
+        return 0
+    except KeyboardInterrupt:
+        return 130
+
+
+if __name__ == "__main__":
+    sys.exit(main())

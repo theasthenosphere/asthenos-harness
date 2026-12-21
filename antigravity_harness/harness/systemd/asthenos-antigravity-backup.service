@@ -1,0 +1,8 @@
+[Unit]
+Description=Antigravity state backup (conversations, database, configs)
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/antigravity_backup.sh
+Nice=19
+IOSchedulingClass=idle

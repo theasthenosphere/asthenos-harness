@@ -1,0 +1,8 @@
+[Unit]
+Description=Asthenosphere — opencode state backup (sessions, keys, transcripts)
+
+[Service]
+Type=oneshot
+ExecStart=%h/.config/opencode/bin/opencode_backup.sh
+Nice=19
+IOSchedulingClass=idle

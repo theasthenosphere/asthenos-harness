@@ -1,0 +1,7 @@
+{
+  "name": "asthenos-harness",
+  "displayName": "Antigravity Harness",
+  "version": "1.0.0",
+  "description": "Antigravity harness plugin: STAM/TIDE memory recall hook and session start hook.",
+  "author": "theasthenosphere"
+}

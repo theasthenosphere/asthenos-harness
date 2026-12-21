@@ -1,0 +1,74 @@
+#!/usr/bin/env bash
+# inbox — read the assistant text-channel inbox (see asthenos-user-inbox plugin).
+#
+#   inbox                today's entries
+#   inbox --new          only what arrived since you last ran this
+#   inbox --follow       live tail — watch new text parts as they land
+#   inbox --list         which days exist
+#   inbox 2026-11-15     a specific day
+#
+# The inbox contains ASSISTANT TEXT ONLY (plus your prompts as context, turn
+# boundaries, and errors) — never reasoning, never tool output.
+set -u
+DIR="${HOME}/.local/share/asthenos/inbox"
+CMD="${1:-today}"
+
+md_for() { echo "${DIR}/inbox-$1.md"; }
+
+case "$CMD" in
+  --follow|-f)
+    # Live tail of the text channel. Run this in a second terminal while the
+    # agent works: entries appear as each text part completes, and reasoning is
+    # never in this stream, so nothing scrolls past unread.
+    mkdir -p "$DIR"
+    echo "(following the text channel — Ctrl-C to stop)"
+    # Re-resolve the day file every minute so an overnight follow rolls over at
+    # midnight instead of silently tailing yesterday's file.
+    while true; do
+      f="$(md_for "$(date +%F)")"
+      touch "$f"
+      timeout 60 tail -n 0 -F "$f" 2>/dev/null
+    done
+    ;;
+
+  --list|-l)
+    ls -1 "${DIR}"/inbox-*.md 2>/dev/null | sed 's#.*/inbox-##; s#\.md$##' | sort
+    [ -d "$DIR" ] || echo "(inbox directory does not exist yet)"
+    ;;
+
+  --new|-n)
+    d="$(date +%F)"
+    f="$(md_for "$d")"
+    m="${DIR}/.last-read"
+    if [ ! -f "$f" ]; then echo "(no entries today yet)"; exit 0; fi
+    off=0
+    if [ -f "$m" ]; then
+      read -r md_off off _ < "$m" 2>/dev/null || true
+      [ "${md_off:-}" = "$d" ] || off=0
+    fi
+    size=$(stat -c%s "$f")
+    [ "${off:-0}" -gt "$size" ] && off=0
+    if [ "$off" -ge "$size" ]; then
+      echo "(nothing new since last check)"
+      echo "$d $size" > "$m"
+      exit 0
+    fi
+    tail -c "+$((off + 1))" "$f"
+    echo "$d $size" > "$m"
+    ;;
+
+  today|"")
+    f="$(md_for "$(date +%F)")"
+    if [ -f "$f" ]; then cat "$f"; else echo "(no entries today yet)"; fi
+    ;;
+
+  *)
+    f="$(md_for "$CMD")"
+    if [ -f "$f" ]; then
+      cat "$f"
+    else
+      echo "no such day: $CMD  (try: inbox --list)" >&2
+      exit 1
+    fi
+    ;;
+esac

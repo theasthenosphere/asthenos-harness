@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "asthenos-memory": {
+      "command": "python3",
+      "args": [
+        "-m",
+        "samia.mcp_server_main"
+      ],
+      "env": {}
+    }
+  }
+}

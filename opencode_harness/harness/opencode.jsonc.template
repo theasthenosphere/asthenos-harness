@@ -1,0 +1,30 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+
+  // The STAM/TIDE memory store MCP server. Requires `samia` installed
+  // (`pip install samia`); remove this entry if you do not use memory recall.
+  "mcp": {
+    "asthenos-memory": {
+      "type": "local",
+      "command": ["python3", "-m", "samia.mcp_server_main"],
+      "enabled": true,
+      "environment": {}
+    }
+  },
+
+  "experimental": {
+    "continue_loop_on_deny": true
+  },
+
+  "plugins": [
+    "__HARNESS_DIR__/plugins/asthenos-watchdog",
+    "__HARNESS_DIR__/plugins/asthenos-provenance",
+    "__HARNESS_DIR__/plugins/asthenos-recall",
+    "__HARNESS_DIR__/plugins/asthenos-autopilot",
+    "__HARNESS_DIR__/plugins/asthenos-inbox-provenance",
+    "__HARNESS_DIR__/plugins/asthenos-user-inbox"
+  ],
+
+  "share": "disabled",
+  "autoupdate": "notify"
+}
